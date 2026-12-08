@@ -15,9 +15,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdio.h>   // for snprintf (building text with numbers into strings)
-#include <string.h>   // for strcmp and strlen 
-
+#include <stdio.h>    // for snprintf (building text with numbers into strings)
+#include <string.h>   // for strcmp, strncmp and strlen
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -27,7 +26,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define MORSE_UNIT_MS    200   // length of one Morse "unit" (a dot) in ms
+#define MORSE_MAX_STEPS  400   // max LED on/off steps in one message
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -52,11 +52,142 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* ---------- Sending text to the PC ---------- */
 static void send(const char *text)
 {
   HAL_UART_Transmit(&huart2, (uint8_t*)text, strlen(text), 100);
 }
 
+/* ---------- Morse code tables ---------- */
+// Morse patterns for the letters A-Z
+static const char *morseLetters[26] = {
+  ".-",   "-...", "-.-.", "-..",  ".",    "..-.", "--.",  "....", "..",
+  ".---", "-.-",  ".-..", "--",   "-.",   "---",  ".--.", "--.-", ".-.",
+  "...",  "-",    "..-",  "...-", ".--",  "-..-", "-.--", "--.."
+};
+// Morse patterns for the digits 0-9
+static const char *morseDigits[10] = {
+  "-----", ".----", "..---", "...--", "....-",
+  ".....", "-....", "--...", "---..", "----."
+};
+
+/* ---------- Morse "timeline" ----------
+ * A message is turned into a list of steps: LED on or off for a number of units.
+ * Morse timing rules (1 unit = MORSE_UNIT_MS):
+ *   dot = 1 unit on, dash = 3 units on
+ *   gap inside a letter = 1 unit, between letters = 3 units, between words = 7 units
+ */
+typedef struct {
+  uint8_t ledOn;   // 1 = LED on, 0 = LED off
+  uint8_t units;   // how long, in Morse units
+} MorseStep;
+
+static MorseStep morseSteps[MORSE_MAX_STEPS];
+static uint16_t  morseStepCount = 0;   // how many steps in the current message
+static uint16_t  morseStepIndex = 0;   // which step is playing now
+static uint32_t  morseStepStart = 0;   // when the current step started (ms)
+static uint8_t   morsePlaying   = 0;   // 1 while a message is being flashed
+
+// Find the Morse pattern for one character (NULL if we don't know it)
+static const char *morseFor(char c)
+{
+  if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';          // lower case -> upper case
+  if (c >= 'A' && c <= 'Z') return morseLetters[c - 'A'];
+  if (c >= '0' && c <= '9') return morseDigits[c - '0'];
+  return NULL;
+}
+
+// Add one step to the timeline
+static void morseAddStep(uint8_t ledOn, uint8_t units)
+{
+  if (morseStepCount < MORSE_MAX_STEPS)
+  {
+    morseSteps[morseStepCount].ledOn = ledOn;
+    morseSteps[morseStepCount].units = units;
+    morseStepCount++;
+  }
+}
+
+// Switch LD2 on or off
+static void ledSet(uint8_t on)
+{
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+// Turn a text into LED steps, print the Morse to the PC and start flashing
+static void morseStart(const char *text)
+{
+  uint8_t pendingGap = 0;   // LED-off gap to insert before the next dot/dash
+  morseStepCount = 0;
+
+  send("Morse: ");
+  for (const char *p = text; *p != '\0'; p++)
+  {
+    if (*p == ' ')                       // space = gap between words
+    {
+      if (morseStepCount > 0 && pendingGap != 7)   // ignore extra/leading spaces
+      {
+        pendingGap = 7;
+        send("/ ");
+      }
+      continue;
+    }
+
+    const char *code = morseFor(*p);
+    if (code == NULL) continue;          // skip characters we don't know
+
+    for (const char *s = code; *s != '\0'; s++)
+    {
+      if (pendingGap > 0) morseAddStep(0, pendingGap);   // LED off: the gap
+      morseAddStep(1, (*s == '.') ? 1 : 3);              // LED on: dot or dash
+      pendingGap = 1;                                    // next gap: inside a letter
+    }
+    pendingGap = 3;                      // next gap: between letters
+    send(code);
+    send(" ");
+  }
+  send("\r\n");
+
+  if (morseStepCount == 0)
+  {
+    send("Nothing to send (use letters A-Z and digits 0-9).\r\n");
+    return;
+  }
+
+  // start playing the first step
+  morseStepIndex = 0;
+  morseStepStart = HAL_GetTick();
+  morsePlaying   = 1;
+  ledSet(morseSteps[0].ledOn);
+}
+
+// Called again and again from the main loop: moves to the next step when it's time
+static void morseUpdate(void)
+{
+  if (!morsePlaying) return;
+
+  uint32_t stepLength = (uint32_t)morseSteps[morseStepIndex].units * MORSE_UNIT_MS;
+  if (HAL_GetTick() - morseStepStart >= stepLength)
+  {
+    morseStepIndex++;
+    if (morseStepIndex >= morseStepCount)   // message finished
+    {
+      morsePlaying = 0;
+      ledSet(0);
+      send("Done.\r\n");
+      return;
+    }
+    ledSet(morseSteps[morseStepIndex].ledOn);
+    morseStepStart = HAL_GetTick();
+  }
+}
+
+// Stop a message in the middle
+static void morseStop(void)
+{
+  morsePlaying = 0;
+  ledSet(0);
+}
 /* USER CODE END 0 */
 
 /**
@@ -67,13 +198,13 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-  uint32_t delays[] = {2000, 200, 50};       // blink speeds in ms: slow, medium, fast
+  uint32_t delays[] = {2000, 200, 50};      // blink speeds in ms: slow, medium, fast
   uint8_t mode = 0;                         // which speed we're using (0, 1 or 2)
   uint32_t lastToggle = 0;                  // when the LED last changed
   GPIO_PinState lastButton = GPIO_PIN_SET;  // button state last time (SET = not pressed)
   const char *names[] = {"slow", "medium", "fast"};
-  char cmd[20];      // the command being typed
-  uint8_t cmdLen = 0;   //how many characters so far 
+  char cmd[64];                             // the command being typed
+  uint8_t cmdLen = 0;                       // how many characters so far
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -96,25 +227,25 @@ int main(void)
   MX_GPIO_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-  // Turn on the internal pull-up for the blue button (PC13),
-  // so the pin reads a steady "not pressed" when the button is released
+  // Turn on the internal pull-up for the button pin (PC13),
+  // so the pin reads a steady "not pressed" when nothing is connected
   GPIO_InitTypeDef buttonConfig = {0};
   buttonConfig.Pin  = B1_Pin;
   buttonConfig.Mode = GPIO_MODE_INPUT;
   buttonConfig.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(B1_GPIO_Port, &buttonConfig);
-  char hello[] = "Hello from STM32! Tap the wire to change speed. \r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t*)hello, sizeof(hello) - 1, 100);
+
+  send("Hello from STM32! Type help for commands.\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-     /* USER CODE END WHILE */
+    /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    // --- check the button ---
+    // --- check the button (wire from PC13 to GND) ---
     GPIO_PinState button = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
     if (button == GPIO_PIN_RESET && lastButton == GPIO_PIN_SET)  // just pressed
     {
@@ -122,18 +253,23 @@ int main(void)
       HAL_Delay(20);           // debounce
 
       char msg[40];
-      int len = snprintf(msg, sizeof(msg), "Speed: %s (%lu ms)\r\n", names[mode], delays[mode]);
-      HAL_UART_Transmit(&huart2, (uint8_t*)msg, len, 100);
+      snprintf(msg, sizeof(msg), "Speed: %s (%lu ms)\r\n", names[mode], delays[mode]);
+      send(msg);
     }
     lastButton = button;
 
-    // --- blink the LED without blocking ---
-    if (HAL_GetTick() - lastToggle >= delays[mode])
+    // --- LED: Morse message has priority, otherwise normal blinking ---
+    if (morsePlaying)
+    {
+      morseUpdate();
+    }
+    else if (HAL_GetTick() - lastToggle >= delays[mode])
     {
       HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
       lastToggle = HAL_GetTick();
     }
 
+    // --- receive commands from the PC ---
     uint8_t ch;
     if (HAL_UART_Receive(&huart2, &ch, 1, 0) == HAL_OK)   // a character arrived?
     {
@@ -142,28 +278,41 @@ int main(void)
         if (cmdLen > 0)
         {
           cmd[cmdLen] = '\0';              // end the text
-          char msg[60];
+          cmdLen = 0;                      // ready for the next command
+          char msg[80];
+          uint8_t showSpeed = 0;
 
-          if      (strcmp(cmd, "slow") == 0)   mode = 0;
-          else if (strcmp(cmd, "medium") == 0) mode = 1;
-          else if (strcmp(cmd, "fast") == 0)   mode = 2;
+          if (strncmp(cmd, "morse ", 6) == 0)          // e.g. "morse SOS"
+          {
+            morseStart(cmd + 6);                       // the text after "morse "
+          }
+          else if (strcmp(cmd, "stop") == 0)
+          {
+            morseStop();
+            send("Stopped.\r\n");
+          }
+          else if (strcmp(cmd, "slow") == 0)   { mode = 0; showSpeed = 1; }
+          else if (strcmp(cmd, "medium") == 0) { mode = 1; showSpeed = 1; }
+          else if (strcmp(cmd, "fast") == 0)   { mode = 2; showSpeed = 1; }
           else if (strcmp(cmd, "help") == 0)
           {
-            send("Commands: slow, medium, fast, help\r\n");
-            cmdLen = 0;
-            continue;                      // skip the speed message
+            send("Commands:\r\n");
+            send("  morse <text>  flash text in Morse code, e.g. morse SOS\r\n");
+            send("  stop          stop the Morse message\r\n");
+            send("  slow / medium / fast   blink speed\r\n");
+            send("  help          show this list\r\n");
           }
           else
           {
             snprintf(msg, sizeof(msg), "Unknown command: %s (type help)\r\n", cmd);
             send(msg);
-            cmdLen = 0;
-            continue;
           }
 
-          snprintf(msg, sizeof(msg), "Speed: %s (%lu ms)\r\n", names[mode], delays[mode]);
-          send(msg);
-          cmdLen = 0;                      // ready for the next command
+          if (showSpeed)
+          {
+            snprintf(msg, sizeof(msg), "Speed: %s (%lu ms)\r\n", names[mode], delays[mode]);
+            send(msg);
+          }
         }
       }
       else if (cmdLen < sizeof(cmd) - 1)   // normal character: store it
