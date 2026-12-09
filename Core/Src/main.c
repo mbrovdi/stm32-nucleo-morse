@@ -28,6 +28,12 @@
 /* USER CODE BEGIN PD */
 #define MORSE_UNIT_MS    200   // length of one Morse "unit" (a dot) in ms
 #define MORSE_MAX_STEPS  400   // max LED on/off steps in one message
+
+// Morse input from the "key" (wire from PC13 to GND)
+#define TAP_DEBOUNCE_MS    30    // ignore contact bounce shorter than this
+#define TAP_DOT_MAX_MS     300   // press shorter than this = dot, longer = dash
+#define TAP_LETTER_GAP_MS  700   // pause this long after a release = letter finished
+#define TAP_WORD_GAP_MS    1800  // pause this long = word finished
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -188,6 +194,98 @@ static void morseStop(void)
   morsePlaying = 0;
   ledSet(0);
 }
+
+/* ---------- Morse input: tapping on PC13 ---------- */
+// Reverse lookup: find the character for a dot/dash pattern ('?' if unknown)
+static char morseDecode(const char *pattern)
+{
+  for (int i = 0; i < 26; i++)
+    if (strcmp(pattern, morseLetters[i]) == 0) return 'A' + i;
+  for (int i = 0; i < 10; i++)
+    if (strcmp(pattern, morseDigits[i]) == 0) return '0' + i;
+  return '?';
+}
+
+static GPIO_PinState tapRaw        = GPIO_PIN_SET;  // last raw reading of the pin
+static GPIO_PinState tapStable     = GPIO_PIN_SET;  // debounced state (SET = not pressed)
+static uint32_t      tapRawChange  = 0;             // when the raw reading last changed
+static uint8_t       tapDown       = 0;             // 1 while the key is pressed
+static uint32_t      tapPressStart = 0;             // when the current press started
+static uint32_t      tapRelease    = 0;             // when the key was last released
+static char          tapPattern[8];                 // dots and dashes of the current letter
+static uint8_t       tapLen        = 0;
+static char          tapWord[32];                   // letters of the current word
+static uint8_t       tapWordLen    = 0;
+
+// 1 while someone is tapping (pauses the normal blinking so LD2 shows the taps)
+static uint8_t tapIsActive(void)
+{
+  return tapDown || tapLen > 0 || tapWordLen > 0;
+}
+
+// Called on every pass of the main loop with the current pin reading
+static void tapUpdate(GPIO_PinState raw)
+{
+  uint32_t now = HAL_GetTick();
+
+  // --- debounce: accept a new state only after it has been steady for a while ---
+  if (raw != tapRaw)
+  {
+    tapRaw = raw;
+    tapRawChange = now;
+  }
+  if (tapRaw != tapStable && now - tapRawChange >= TAP_DEBOUNCE_MS)
+  {
+    tapStable = tapRaw;
+
+    if (tapStable == GPIO_PIN_RESET)          // key pressed
+    {
+      tapDown = 1;
+      tapPressStart = now;
+      if (!morsePlaying) ledSet(1);           // LD2 shows the key
+    }
+    else                                      // key released
+    {
+      tapDown = 0;
+      tapRelease = now;
+      if (!morsePlaying) ledSet(0);
+
+      uint32_t length = now - tapPressStart;  // how long it was pressed
+      char symbol = (length < TAP_DOT_MAX_MS) ? '.' : '-';
+      if (tapLen < sizeof(tapPattern) - 1) tapPattern[tapLen++] = symbol;
+
+      char echo[2] = {symbol, '\0'};          // show the dot/dash straight away
+      send(echo);
+    }
+  }
+
+  // --- pauses: decide when a letter or a word is finished ---
+  if (!tapDown)
+  {
+    if (tapLen > 0 && now - tapRelease >= TAP_LETTER_GAP_MS)
+    {
+      tapPattern[tapLen] = '\0';
+      char letter = morseDecode(tapPattern);
+      tapLen = 0;
+
+      char msg[16];
+      snprintf(msg, sizeof(msg), "  = %c\r\n", letter);
+      send(msg);
+
+      if (tapWordLen < sizeof(tapWord) - 1) tapWord[tapWordLen++] = letter;
+    }
+
+    if (tapWordLen > 0 && now - tapRelease >= TAP_WORD_GAP_MS)
+    {
+      tapWord[tapWordLen] = '\0';
+      tapWordLen = 0;
+
+      char msg[48];
+      snprintf(msg, sizeof(msg), "Word: %s\r\n", tapWord);
+      send(msg);
+    }
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -201,7 +299,6 @@ int main(void)
   uint32_t delays[] = {2000, 200, 50};      // blink speeds in ms: slow, medium, fast
   uint8_t mode = 0;                         // which speed we're using (0, 1 or 2)
   uint32_t lastToggle = 0;                  // when the LED last changed
-  GPIO_PinState lastButton = GPIO_PIN_SET;  // button state last time (SET = not pressed)
   const char *names[] = {"slow", "medium", "fast"};
   char cmd[64];                             // the command being typed
   uint8_t cmdLen = 0;                       // how many characters so far
@@ -235,7 +332,7 @@ int main(void)
   buttonConfig.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(B1_GPIO_Port, &buttonConfig);
 
-  send("Hello from STM32! Type help for commands.\r\n");
+  send("Hello from STM32! Type help for commands, or tap Morse on PC13.\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -245,23 +342,17 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    // --- check the button (wire from PC13 to GND) ---
-    GPIO_PinState button = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
-    if (button == GPIO_PIN_RESET && lastButton == GPIO_PIN_SET)  // just pressed
-    {
-      mode = (mode + 1) % 3;   // next speed
-      HAL_Delay(20);           // debounce
+    // --- Morse key: wire from PC13 to GND (short = dot, long = dash) ---
+    tapUpdate(HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin));
 
-      char msg[40];
-      snprintf(msg, sizeof(msg), "Speed: %s (%lu ms)\r\n", names[mode], delays[mode]);
-      send(msg);
-    }
-    lastButton = button;
-
-    // --- LED: Morse message has priority, otherwise normal blinking ---
+    // --- LED: Morse message first, then tapping, otherwise normal blinking ---
     if (morsePlaying)
     {
       morseUpdate();
+    }
+    else if (tapIsActive())
+    {
+      // LD2 is showing the key presses, so don't blink
     }
     else if (HAL_GetTick() - lastToggle >= delays[mode])
     {
@@ -301,6 +392,9 @@ int main(void)
             send("  stop          stop the Morse message\r\n");
             send("  slow / medium / fast   blink speed\r\n");
             send("  help          show this list\r\n");
+            send("Morse key: touch the wire from PC13 to GND.\r\n");
+            send("  short touch = dot, long touch (0.3 s+) = dash\r\n");
+            send("  short pause = end of letter, long pause = end of word\r\n");
           }
           else
           {
