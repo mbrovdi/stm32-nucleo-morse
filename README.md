@@ -1,3 +1,9 @@
+
+## Demo
+The board receives "morse SOS" over UART and flashes it on the LED using standard Morse timing (dot = 1 unit, dash = 3 units)
+
+https://github.com/user-attachments/assets/eea632c3-42da-4d3b-a740-c68ccb3b327c
+
 # STM32 Nucleo Morse Code Translator
 
 A small embedded project on the **NUCLEO-F411RE** (STM32F411RE, Arm Cortex-M4).
